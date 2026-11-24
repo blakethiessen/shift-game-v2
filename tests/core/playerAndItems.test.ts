@@ -1,7 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import { GameEngine } from '../../src/core/gameEngine';
 import { findPath, findNearestFreeTile } from '../../src/core/pathfinding';
-import { takeDamage, getHealthStateForSpeed } from '../../src/core/playerLogic';
+import {
+  takeDamage,
+  getHealthStateForSpeed,
+  updateLocalPlayerMovementAndHover,
+} from '../../src/core/playerLogic';
 import {
   createDefaultPlayerInput,
   Direction,
@@ -339,7 +343,7 @@ describe('playerAndItems & pathfinding', () => {
     expect(state.players[0].y).toBe(325);
   });
 
-  it('prevents multi-box seam clipping and diagonal non-contact box drag', () => {
+  it('prevents multi-box seam clipping while allowing sideways box dragging', () => {
     const engine = new GameEngine(42);
     engine.loadRoom('tooMany');
     const state = engine.getState();
@@ -369,19 +373,74 @@ describe('playerAndItems & pathfinding', () => {
     engine.tick(16.67, p1In, createDefaultPlayerInput());
     expect(state.players[0].y).toBeGreaterThanOrEqual(222);
 
-    // Diagonal DownRight into left face of b2 at (125, 200) which has a wall on its right (150, 200)
-    grid.cells[6][8].collides = true;
+    // Corner rescue / sideways drag: box at (125, 200) pinned against walls on right (150, 200) and bottom (125, 225)
+    grid.cells[5][7].collides = false;
+    grid.cells[6][8].collides = true; // wall on right
+    grid.cells[5][9].collides = true; // wall on bottom (corner!)
     grid.boxes = [
-      { id: 'b2', world: 'neutral', x: 125, y: 200, gid: 1, linkedBoxId: null },
+      { id: 'b2', world: 'neutral', x: 125, y: 200, gid: 1, linkedBoxId: 'b2_d' },
     ];
-    state.players[0].x = 104; // hitbox right 126 overlaps b2 left 126 if moving right
+    otherGrid.boxes = [
+      { id: 'b2_d', world: 'dangerous', x: 125, y: 200, gid: 1, linkedBoxId: 'b2' },
+    ];
+    for (let x = 3; x <= 7; x++) {
+      for (let y = 6; y <= 10; y++) {
+        otherGrid.cells[x][y].collides = false;
+        otherGrid.cells[x][y].noLight = false;
+        otherGrid.cells[x][y].floorGid = 926;
+      }
+    }
+
+    // Press Right + Up against left face of cornered box to drag it up out of the corner
+    state.players[0].x = 104; // flush with left face of b2 (104 + 22 === 125 + 1)
+    state.players[0].y = 200;
+    const p1DragOut = createDefaultPlayerInput();
+    p1DragOut.right = true;
+    p1DragOut.up = true;
+    for (let i = 0; i < 5; i++) {
+      engine.tick(16.67, p1DragOut, createDefaultPlayerInput());
+    }
+    // X stays blocked by right wall, while box (and its linked twin) drags upward with the player
+    expect(grid.boxes[0].x).toBe(125);
+    expect(grid.boxes[0].y).toBeLessThan(200);
+    expect(otherGrid.boxes[0].y).toBe(grid.boxes[0].y);
+    expect(state.players[0].y).toBeCloseTo(grid.boxes[0].y, 5);
+    expect(state.players[0].boxColliding).toBe(true);
+
+    // Open-space diagonal push: pressing Right + Down moves the box both right and down with the player
+    grid.cells[6][8].collides = false;
+    grid.cells[5][9].collides = false;
+    grid.boxes[0].x = 125;
+    grid.boxes[0].y = 200;
+    otherGrid.boxes[0].x = 125;
+    otherGrid.boxes[0].y = 200;
+    state.players[0].x = 104;
     state.players[0].y = 200;
     const p1Diag = createDefaultPlayerInput();
     p1Diag.right = true;
     p1Diag.down = true;
-    engine.tick(16.67, p1Diag, createDefaultPlayerInput());
-    // Player X is blocked at box left edge; b2.y must NOT be dragged down without horizontal overlap!
-    expect(grid.boxes[0].y).toBe(200);
+    for (let i = 0; i < 5; i++) {
+      engine.tick(16.67, p1Diag, createDefaultPlayerInput());
+    }
+    expect(grid.boxes[0].x).toBeGreaterThan(125);
+    expect(grid.boxes[0].y).toBeGreaterThan(200);
+    expect(otherGrid.boxes[0].x).toBe(grid.boxes[0].x);
+    expect(otherGrid.boxes[0].y).toBe(grid.boxes[0].y);
+
+    // Client-side local prediction (updateLocalPlayerMovementAndHover) also supports sideways drag
+    grid.cells[6][8].collides = true;
+    grid.boxes[0].x = 125;
+    grid.boxes[0].y = 200;
+    otherGrid.boxes[0].x = 125;
+    otherGrid.boxes[0].y = 200;
+    state.players[0].x = 104;
+    state.players[0].y = 200;
+    for (let i = 0; i < 5; i++) {
+      updateLocalPlayerMovementAndHover(state, 0, 16.67, p1DragOut);
+    }
+    expect(grid.boxes[0].x).toBe(125);
+    expect(grid.boxes[0].y).toBeLessThan(200);
+    expect(otherGrid.boxes[0].y).toBe(grid.boxes[0].y);
   });
 
   it('enforces 500ms weapon cooldown even while moving', () => {

@@ -1352,74 +1352,119 @@ export interface PlayerSeqTracker {
   pingSeq: number;
 }
 
-function resolveBoxPushAxis(
+function resolveBoxPush(
   player: PlayerState,
   grid: WorldGridState,
   otherGrid: WorldGridState,
   otherPlayer: PlayerState,
-  axis: 'x' | 'y',
-  prevCoord: number,
+  oldX: number,
+  oldY: number,
   isClientSync: boolean
 ): boolean {
   const overlapped = findOverlappingBoxes(grid, player.x, player.y);
   if (overlapped.length === 0) return false;
 
-  let delta = player[axis] - prevCoord;
-  let fallbackCoord = prevCoord;
+  let dx = player.x - oldX;
+  let dy = player.y - oldY;
+  let blockedFallbackX = oldX;
+  let blockedFallbackY = oldY;
 
   if (isClientSync && overlapped.length === 1) {
     const box = overlapped[0];
-    const min = player[axis] + PLAYER_HITBOX_MIN;
-    const max = player[axis] + PLAYER_HITBOX_MAX;
-    const prevMin = prevCoord + PLAYER_HITBOX_MIN;
-    const prevMax = prevCoord + PLAYER_HITBOX_MAX;
-    const boxMin = box[axis] + BOX_HITBOX_MIN;
-    const boxMax = box[axis] + BOX_HITBOX_MAX;
-    const wasOverlapping = prevMin < boxMax && prevMax > boxMin;
-    if (!wasOverlapping && max > boxMin && min < boxMax) {
-      const contactCoord =
-        player[axis] >= prevCoord
-          ? boxMin - PLAYER_HITBOX_MAX
-          : boxMax - PLAYER_HITBOX_MIN;
-      fallbackCoord = contactCoord;
-      delta =
-        player[axis] >= prevCoord
-          ? Math.max(0, player[axis] - Math.max(prevCoord, contactCoord))
-          : Math.min(0, player[axis] - Math.min(prevCoord, contactCoord));
+    const wasOverlappingX =
+      oldX + PLAYER_HITBOX_MIN < box.x + BOX_HITBOX_MAX &&
+      oldX + PLAYER_HITBOX_MAX > box.x + BOX_HITBOX_MIN;
+    const wasOverlappingY =
+      oldY + PLAYER_HITBOX_MIN < box.y + BOX_HITBOX_MAX &&
+      oldY + PLAYER_HITBOX_MAX > box.y + BOX_HITBOX_MIN;
+
+    if (!wasOverlappingX) {
+      const contactX =
+        player.x >= oldX
+          ? box.x + BOX_HITBOX_MIN - PLAYER_HITBOX_MAX
+          : box.x + BOX_HITBOX_MAX - PLAYER_HITBOX_MIN;
+      blockedFallbackX = contactX;
+      dx =
+        player.x >= oldX
+          ? Math.max(0, player.x - Math.max(oldX, contactX))
+          : Math.min(0, player.x - Math.min(oldX, contactX));
+      if (wasOverlappingY && Math.abs(oldX - contactX) > 0.01) {
+        dy = 0;
+      }
+    }
+    if (!wasOverlappingY) {
+      const contactY =
+        player.y >= oldY
+          ? box.y + BOX_HITBOX_MIN - PLAYER_HITBOX_MAX
+          : box.y + BOX_HITBOX_MAX - PLAYER_HITBOX_MIN;
+      blockedFallbackY = contactY;
+      dy =
+        player.y >= oldY
+          ? Math.max(0, player.y - Math.max(oldY, contactY))
+          : Math.min(0, player.y - Math.min(oldY, contactY));
+      if (wasOverlappingX && Math.abs(oldY - contactY) > 0.01) {
+        dx = 0;
+      }
     }
   }
 
-  if (delta === 0) {
-    player[axis] = fallbackCoord;
-    return true;
-  }
+  const pairs = overlapped.map((box) => ({
+    box,
+    linked: otherGrid.boxes.find((b) => b.id === box.linkedBoxId),
+  }));
 
-  const moved: Array<{ box: BoxEntity; linked: BoxEntity | undefined }> = [];
-  for (const box of overlapped) {
-    const linked = otherGrid.boxes.find((b) => b.id === box.linkedBoxId);
-    box[axis] += delta;
-    if (linked) linked[axis] += delta;
-    moved.push({ box, linked });
-  }
+  if (dx !== 0) {
+    for (const { box, linked } of pairs) {
+      box.x += dx;
+      if (linked) linked.x += dx;
+    }
 
-  let blocked = false;
-  for (const { box, linked } of moved) {
-    if (
-      doesBoxCollide(grid, box) ||
-      (linked ? doesBoxCollide(otherGrid, linked, otherPlayer) : false)
-    ) {
-      blocked = true;
-      break;
+    let blockedX = false;
+    for (const { box, linked } of pairs) {
+      if (
+        doesBoxCollide(grid, box) ||
+        (linked ? doesBoxCollide(otherGrid, linked, otherPlayer) : false)
+      ) {
+        blockedX = true;
+        break;
+      }
+    }
+
+    if (blockedX) {
+      for (const { box, linked } of pairs) {
+        box.x -= dx;
+        if (linked) linked.x -= dx;
+      }
+      player.x = blockedFallbackX;
     }
   }
 
-  if (blocked) {
-    for (const { box, linked } of moved) {
-      box[axis] -= delta;
-      if (linked) linked[axis] -= delta;
+  if (dy !== 0) {
+    for (const { box, linked } of pairs) {
+      box.y += dy;
+      if (linked) linked.y += dy;
     }
-    player[axis] = fallbackCoord;
+
+    let blockedY = false;
+    for (const { box, linked } of pairs) {
+      if (
+        doesBoxCollide(grid, box) ||
+        (linked ? doesBoxCollide(otherGrid, linked, otherPlayer) : false)
+      ) {
+        blockedY = true;
+        break;
+      }
+    }
+
+    if (blockedY) {
+      for (const { box, linked } of pairs) {
+        box.y -= dy;
+        if (linked) linked.y -= dy;
+      }
+      player.y = blockedFallbackY;
+    }
   }
+
   return true;
 }
 
@@ -1530,24 +1575,14 @@ export function updateSinglePlayer(
       player.attackState.hasDealtKnockback = false;
     }
 
-    let pushedAnyBox = false;
     if (
       clientSync &&
       canMoveDirectlyWithClientSync(grid, oldX, oldY, targetNextX, targetNextY)
     ) {
-      const prevX = player.x;
       player.x = targetNextX;
-      if (resolveBoxPushAxis(player, grid, otherGrid, otherPlayer, 'x', prevX, true)) {
-        pushedAnyBox = true;
-      }
-      const prevY = player.y;
       player.y = targetNextY;
-      if (resolveBoxPushAxis(player, grid, otherGrid, otherPlayer, 'y', prevY, true)) {
-        pushedAnyBox = true;
-      }
     } else {
-      // X-axis step + per-axis multi-box push resolution
-      const prevX = player.x;
+      // X-axis step
       const nextX = targetNextX;
       const hitDoorX = findCollidingDoor(grid, nextX, player.y);
       if (hitDoorX) {
@@ -1559,13 +1594,9 @@ export function updateSinglePlayer(
           : !doesPlayerCollideWithWalls(grid, nextX, player.y)
       ) {
         player.x = nextX;
-        if (resolveBoxPushAxis(player, grid, otherGrid, otherPlayer, 'x', prevX, Boolean(clientSync))) {
-          pushedAnyBox = true;
-        }
       }
 
-      // Y-axis step + per-axis multi-box push resolution
-      const prevY = player.y;
+      // Y-axis step
       const nextY = targetNextY;
       const hitDoorY = findCollidingDoor(grid, player.x, nextY);
       if (hitDoorY) {
@@ -1577,12 +1608,19 @@ export function updateSinglePlayer(
           : !doesPlayerCollideWithWalls(grid, player.x, nextY)
       ) {
         player.y = nextY;
-        if (resolveBoxPushAxis(player, grid, otherGrid, otherPlayer, 'y', prevY, Boolean(clientSync))) {
-          pushedAnyBox = true;
-        }
       }
     }
-    player.boxColliding = pushedAnyBox;
+
+    // Linked cross-dimension Box pushing (applied after both axes to allow sideways/corner dragging)
+    player.boxColliding = resolveBoxPush(
+      player,
+      grid,
+      otherGrid,
+      otherPlayer,
+      oldX,
+      oldY,
+      Boolean(clientSync)
+    );
   } else {
     player.velocity = { x: 0, y: 0 };
     if (player.attackState.active && player.attackState.timerMs > 0) {
@@ -1730,8 +1768,9 @@ export function updateLocalPlayerMovementAndHover(
     player.attackState.weapon = null;
     player.attackState.hasDealtKnockback = false;
 
-    let pushedAnyBox = false;
-    const prevX = player.x;
+    const oldX = player.x;
+    const oldY = player.y;
+
     const nextX = player.x + player.velocity.x;
     const hitDoorX = findCollidingDoor(grid, nextX, player.y);
     if (hitDoorX) {
@@ -1739,12 +1778,8 @@ export function updateLocalPlayerMovementAndHover(
       player.atDoorId = hitDoorX.id;
     } else if (!doesPlayerCollideWithWalls(grid, nextX, player.y)) {
       player.x = nextX;
-      if (resolveBoxPushAxis(player, grid, otherGrid, otherPlayer, 'x', prevX, false)) {
-        pushedAnyBox = true;
-      }
     }
 
-    const prevY = player.y;
     const nextY = player.y + player.velocity.y;
     const hitDoorY = findCollidingDoor(grid, player.x, nextY);
     if (hitDoorY) {
@@ -1752,12 +1787,17 @@ export function updateLocalPlayerMovementAndHover(
       player.atDoorId = hitDoorY.id;
     } else if (!doesPlayerCollideWithWalls(grid, player.x, nextY)) {
       player.y = nextY;
-      if (resolveBoxPushAxis(player, grid, otherGrid, otherPlayer, 'y', prevY, false)) {
-        pushedAnyBox = true;
-      }
     }
 
-    player.boxColliding = pushedAnyBox;
+    player.boxColliding = resolveBoxPush(
+      player,
+      grid,
+      otherGrid,
+      otherPlayer,
+      oldX,
+      oldY,
+      false
+    );
   } else {
     player.velocity = { x: 0, y: 0 };
     if (player.attackState.active && player.attackState.timerMs > 0) {
